@@ -22,6 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the check modules.
 - `tests/agent_client.py` as a replacement for `tests/test_client.py`. It waits
   for the agent, validates the answer and exits non zero on a broken agent.
+- `tests/test_module_loading.py` covers the rules for check modules: which names
+  are allowed, which files may be executed and what a module may not touch.
 
 ### Changed
 
@@ -51,6 +53,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   does not lose them.
 - The continuous integration runs on Python 3.12 and 3.13, Python 3.9 is no
   longer supported (its builds are gone from the GitHub runners).
+- A custom check module is not executed at startup any more. Its `check()` is
+  validated by signature instead, so a check that measures something on the
+  machine does not run twice, and a check that blocks can not hold up the start
+  of the agent. The return value is validated on every agent-check, where a
+  wrong type degrades the weight to `fallback_weight`.
+- A check module that can not be imported is skipped instead of stopping the
+  agent. One missing requirement of one optional check used to leave the instance
+  without any weight at all; now the remaining checks keep weighing and only an
+  agent without a single usable check gives up.
+
+### Security
+
+- The names in `check.general/check_modules` are validated before the file system
+  is touched. A configured name is a python identifier now, so a name like
+  `../../etc/some-check` can no longer make the agent execute an arbitrary file
+  with the privileges of the agent (root in the shipped service unit).
+- A check file has to stay inside the check directory (or inside the buildin
+  directory), so a symlink in the check directory can not point the agent at a
+  file somewhere else on the machine.
+- Check modules are imported as `haproxy_agent_checks.<name>` and never under
+  their bare name. A file called `logging.py` in the check directory used to
+  become the `logging` module of the whole process, which broke every later
+  import and could be used to run code inside the agent.
+- Names that would shadow a python standard library module (or `agent` itself)
+  are rejected with a message that asks to rename the check file.
 
 ## [1.0.0]
 

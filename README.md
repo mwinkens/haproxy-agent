@@ -173,6 +173,54 @@ instance to the `fallback_weight` while the healthy checks can still raise it
 again. Set `fallback_weight` to `1` if a broken check should never drain the
 instance completely.
 
+## Writing a check module
+
+A check module is a single python file in the directory you give the agent on the
+command line, for example `checks/check_disk.py` for the module name `check_disk`
+in `check.general/check_modules`.
+
+```python
+"""
+A check module that weighs the free space of the /var partition
+"""
+
+import shutil
+
+
+def check():
+    """
+    The weight for this check, the agent takes the minimum of all checks
+    """
+    free = shutil.disk_usage("/var").free / shutil.disk_usage("/var").total
+    return int(free * 100)
+```
+
+The rules the agent enforces:
+
+- The module name is a valid python identifier, it may not contain a path and it
+  may not be the name of a python module (`logging`, `os`, ...) because the check
+  would shadow it. The agent refuses to start on such a name.
+- The file stays inside the check directory, a symlink that points somewhere else
+  is not followed.
+- The module has to provide a `check()` the agent can call without arguments. A
+  module without it is skipped at startup, with a warning, the other checks keep
+  working.
+- `check()` returns an `int` weight, `bool` does not count as one. Anything else
+  is treated as a failed check.
+- `check()` is called once per agent-check and has to return within
+  `check.general/check_timeout`. A check that raises, hangs or returns garbage
+  contributes `check.general/fallback_weight`.
+- The weight is clipped to `check.general/min_weight` and `max_weight`, the
+  minimum over all checks is what haproxy gets.
+
+`check_ram` and `check_load` are the two buildin checks and are named after their
+functions, not after their file names: they do not provide `check()`, they are
+weighted by the stages in `[check.ram]` and `[check.load]` instead.
+
+Please note that a check module runs with the privileges of the agent and inside
+its process, there is no sandbox. Keep the check directory owned by root (or by
+the user of the service) and never let anybody else write into it.
+
 ## Testing an installation
 
 Ask the agent the same way haproxy does it:
