@@ -102,12 +102,25 @@ class AgentResilienceTest(unittest.TestCase):
             time.time() - started, 10, "the 30s hanging check was waited for"
         )
 
-    def test_a_module_that_can_not_be_loaded_is_skipped(self):
+    def test_a_module_without_a_usable_check_is_skipped(self):
+        # the check of this module needs an argument, so the agent can not call
+        # it. It is skipped at startup and must not influence the weight, the
+        # healthy ram and load checks of the fixture still answer 100 %
+        agent = self.run_agent(
+            "bad_contract",
+            general="check_modules = check_ram, check_load, check_broken",
+        )
+        self.assertEqual(agent.ask(), "100%")
+        self.assertIn("requires the argument", agent.output())
+
+    def test_a_check_that_returns_garbage_uses_the_fallback_weight(self):
+        # the contract can only be proven by calling it, so a module that returns
+        # something else than an int is a failing check and degrades the instance
         agent = self.run_agent(
             "bad_custom",
             general="check_modules = check_ram, check_load, check_broken",
         )
-        self.assertEqual(agent.ask(), "100%")
+        self.assertEqual(agent.ask(), "0%")
 
     def test_debug_logging_does_not_crash_a_check(self):
         # regression: the log messages used brace placeholders together with

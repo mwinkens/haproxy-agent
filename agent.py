@@ -12,6 +12,8 @@ import configparser
 import functools
 import importlib
 import importlib.util
+import inspect
+import keyword
 import logging
 import logging.handlers
 import os
@@ -39,6 +41,19 @@ BUILTIN_MODULES = {
     CHECK_RAM_MODULE_NAME: CHECK_RAM_COPY_PATH,
     CHECK_LOAD_MODULE_NAME: CHECK_LOAD_COPY_PATH,
 }
+
+# a check module is imported under this package name, so it can never take the
+# place of a python module the agent itself needs
+MODULE_NAMESPACE = "haproxy_agent_checks"
+
+# the module name of the agent itself, a check may not steal it either
+AGENT_MODULE_NAME = Path(__file__).resolve().stem
+
+# names a check file may not shadow, they are imported by the agent and by the
+# checks themselves while the checks run
+RESERVED_MODULE_NAMES = frozenset(sys.builtin_module_names) | frozenset(
+    getattr(sys, "stdlib_module_names", ())
+)
 
 # The ram and load plugins are nagios style checks and use the nagios states
 STATE_OK = 0
@@ -140,20 +155,63 @@ def configure_logging(
     logger.addHandler(file_handler)
 
 
+def module_name_error(module_name: str) -> str:
+    """
+    Why a check module name can not be used, an empty string when it can
+
+    The name comes out of the configuration and becomes a file name as well as a
+    python module name, so it has to be a plain identifier without any path
+    elements. Otherwise the configured value decides which file is executed with
+    the privileges of this agent.
+
+    :param module_name: the name as configured in check.general/check_modules
+    :return: the reason the name is unusable, empty when it is usable
+    """
+    if not module_name.isidentifier():
+        return (
+            f"the check module name {module_name!r} is not a valid name, it must be "
+            "the name of a '<module name>.py' file in the check directory without "
+            "any path"
+        )
+    if keyword.iskeyword(module_name):
+        return (
+            f"the check module name {module_name!r} is a python keyword, name the "
+            f"check file 'check_{module_name}.py' instead"
+        )
+    if module_name == AGENT_MODULE_NAME or module_name in RESERVED_MODULE_NAMES:
+        return (
+            f"the check module name {module_name!r} would shadow the python module "
+            f"{module_name!r}, rename the check file"
+        )
+    return ""
+
+
 def import_module(file_path: Path, module_name: str):
     """
-    Imports the module at filepath and adds it to the known system modules
+    Imports the module at filepath under the check namespace
+
+    The module is registered in sys.modules, plugins need that to find their own
+    classes back, but it is registered as "haproxy_agent_checks.<module name>"
+    and never as its bare name: a check file called "logging.py" would otherwise
+    become the logging module of everything imported later.
+
     :param file_path: path of the resource to import
-    :param module_name: module name under which the resource should be known
+    :param module_name: name of the check, the file name without the suffix
     :return: module
     """
-    sfl = SourceFileLoader(module_name, str(file_path.absolute()))
-    spec = importlib.util.spec_from_loader(module_name, sfl)
+    namespace = f"{MODULE_NAMESPACE}.{module_name}"
+    sfl = SourceFileLoader(namespace, str(file_path.resolve()))
+    spec = importlib.util.spec_from_loader(namespace, sfl)
     if spec is None:
         raise ValueError("Could not load module from path")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    sys.modules[module_name] = module
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        # a module that did not run is not allowed to stay half imported
+        sys.modules.pop(spec.name, None)
+        raise
     return module
 
 
@@ -350,6 +408,10 @@ class AgentPolicy:
             for name in str(general["check_modules"]).split(",")
             if name.strip()
         ]
+        for module_name in self.check_module_names:
+            error = module_name_error(module_name)
+            if error:
+                errors.append(error)
 
         self.general_max_weight = self._number(
             general, "check.general", "max_weight", errors, minimum=0
@@ -780,6 +842,72 @@ class HaproxyAgentServer(socketserver.ThreadingTCPServer):
         logger.error("Error while handling the request of %s", client_address, exc_info=True)
 
 
+def outside_check_directories_error(
+    check_path: Path, check_directory_path: Path
+) -> str:
+    """
+    Why a check file may not be loaded because it is outside every directory the
+    agent loads checks from, an empty string when it is inside one of them
+
+    The module names are validated by the configuration already, this is the
+    second line of defence: a symlink inside the check directory may not point
+    the agent at a file somewhere else, because that file is executed with the
+    privileges of this agent.
+
+    :param check_path: the file that would be imported
+    :param check_directory_path: the directory configured on the command line
+    :return: the reason the file can not be loaded, empty when it can
+    """
+    resolved = check_path.resolve()
+    directories = [check_directory_path.resolve(), BUILTIN_DIRECTORY.resolve()]
+    for directory in directories:
+        if resolved.is_relative_to(directory):
+            return ""
+    return (
+        f"{resolved} is not inside the check directory {directories[0]}, it may be a "
+        "symlink pointing somewhere else"
+    )
+
+
+def check_contract_error(module: Any, module_name: str) -> str:
+    """
+    Why a custom check module can not be used, an empty string when it can
+
+    The contract of a check module is a check() the agent can call without
+    arguments. It is validated without calling it: a check that measures
+    something on the machine should not run twice, only because the agent
+    started. The return value is validated on every single check instead, because
+    that is the only place the agent can see it.
+
+    :param module: the imported check module
+    :param module_name: name of the check, used for the message
+    :return: the reason the module can not be used, empty when it can
+    """
+    function = getattr(module, "check", None)
+    if not callable(function):
+        return f"custom module {module_name} does not provide a check() function"
+
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):
+        # a builtin or C extension we can not inspect, let it run
+        return ""
+
+    required = [
+        parameter.name
+        for parameter in signature.parameters.values()
+        if parameter.default is inspect.Parameter.empty
+        and parameter.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    if required:
+        return (
+            f"check of custom module {module_name} requires the argument(s) "
+            f"{', '.join(required)}, the agent calls it without any"
+        )
+    return ""
+
+
 def create_module_dictionary(
     check_directory_path: Path, check_modules: List[str]
 ) -> Dict[str, Any]:
@@ -790,6 +918,13 @@ def create_module_dictionary(
 
     for module_name in check_modules:
         if not module_name:
+            continue
+
+        # the names are validated with the configuration, keep it safe for callers
+        # that build the list themselves
+        error = module_name_error(module_name)
+        if error:
+            logger.error("Could not load the check %s: %s", module_name, error)
             continue
 
         module_filename = f"{module_name}.py"
@@ -817,6 +952,7 @@ def create_module_dictionary(
                     check_directory_path,
                     BUILTIN_DIRECTORY,
                 )
+                continue
             else:
                 logger.error(
                     "%s does not exist or is not a file, module not found",
@@ -824,32 +960,37 @@ def create_module_dictionary(
                 )
                 continue
 
+        # the file has to stay inside the directories we load checks from
+        escape = outside_check_directories_error(check_path, check_directory_path)
+        if escape:
+            logger.error("Could not load the check %s: %s", module_name, escape)
+            continue
+
         # check that the module can be loaded
         loaded_module = None
         try:
             loaded_module = import_module(check_path, module_name)
             if module_name not in BUILTIN_MODULES:
-                if not callable(getattr(loaded_module, "check", None)):
-                    raise ValueError(
-                        f"custom module {module_name} does not contain 'check' method"
-                    )
-                value = loaded_module.check()
-                # bool is an int subclass, but it is never an intended weight
-                if isinstance(value, bool) or not isinstance(value, int):
-                    raise ValueError(
-                        f"check of custom module {module_name} is invalid, "
-                        "does not return type int"
-                    )
-        except (ModuleNotFoundError, FileNotFoundError) as missing:
+                contract_error = check_contract_error(loaded_module, module_name)
+                if contract_error:
+                    raise ValueError(contract_error)
+        except (ImportError, OSError) as missing:
+            # ModuleNotFoundError and FileNotFoundError are covered by these, a
+            # single check that can not be imported does not justify an agent
+            # that stops weighing, the checks that work keep the instance in the
+            # pool. If nothing can be loaded at all, main() gives up
             logger.error(
-                "Could not import the check %s from %s, did you forget "
+                "Could not import the check %s from %s, skipping it! Did you forget "
                 "'git submodule update --init' or the requirements of the buildin "
                 "checks? (%s)",
                 module_name,
                 check_path,
                 missing,
             )
-            sys.exit(1)
+            logger.debug(
+                "Traceback of the check that could not be imported:", exc_info=True
+            )
+            continue
 
         except ValueError as value_error:
             logger.warning("Exception from %s:", module_name)
