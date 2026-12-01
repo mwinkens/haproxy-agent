@@ -1,3 +1,8 @@
 haproxy-agent.log
+haproxy-agent.log.*
+result.out
+agent.pid
+__pycache__/
+*.pyc
+.pytest_cache/
 .idea
-__pycache__

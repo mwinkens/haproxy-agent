@@ -1,12 +1,24 @@
 stages:
+  - unit
   - test
 
 variables:
   HOST: 127.0.0.1
   PORT: 3000
 
+unit:
+  image: python:3.12-alpine
+  stage: unit
+  tags:
+    - public-docker
+  script:
+    - apk add gcc build-base linux-headers git
+    - git submodule update --init
+    - pip install -r buildins/requirements.txt
+    - python -m unittest discover -s tests -p "test_*.py" -v
+
 test:
-  image: python:3.9-alpine
+  image: python:3.12-alpine
   stage: test
   tags:
     - public-docker
@@ -43,13 +55,14 @@ test:
       - TEST_SCRIPT:
           - integrationtests/test_build_in_checks
         TEST_RESULT:
-          - any
+          - valid
   script:
     - apk add gcc build-base linux-headers git
     - git submodule update --init
     - pip install -r buildins/requirements.txt
-    - python agent.py -host $HOST -p $PORT $TEST_SCRIPT &
-    - sleep 5  # wait for server to boot up
-    - python tests/test_client.py > result.out
+    - python agent.py -host $HOST -p $PORT --log-level DEBUG $TEST_SCRIPT &
+    # the client waits for the agent and refuses anything that is not a weight
+    - python tests/agent_client.py -host $HOST -p $PORT > result.out
     - cat result.out
-    - if [ "$(cat result.out)" = "$TEST_RESULT" ] || [ "$TEST_RESULT" = "any" ] ; then exit 0; else exit 1; fi
+    - kill -0 $!
+    - if [ "$TEST_RESULT" = "valid" ] || [ "$(cat result.out)" = "$TEST_RESULT" ]; then exit 0; else exit 1; fi

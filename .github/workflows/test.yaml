@@ -9,10 +9,50 @@ on:
       - main
 
 jobs:
-  test:
+  unit:
+    name: Unit tests
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc build-essential linux-headers-$(uname -r) git
+          pip install -r buildins/requirements.txt
+
+      - name: Run the unit tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      # informative only until the linting story is finished, see the tooling PR
+      - name: Check the code with pylint
+        continue-on-error: true
+        run: |
+          pip install pylint
+          pylint --rcfile=.pylintrc agent.py
+
+  integration:
+    name: ${{ matrix.test_case.name }}
+
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix:
         test_case:
           - name: Test ram at load at 100%
@@ -36,43 +76,93 @@ jobs:
           - name: Test load at 100%
             TEST_SCRIPT: integrationtests/test_load_check_100
             TEST_RESULT: 10%
-          - name: Test buildins
+          - name: Test the buildin checks answer a weight
             TEST_SCRIPT: integrationtests/test_build_in_checks
-            TEST_RESULT: any
+            TEST_RESULT: valid
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
-      - name: Checkout submodules
-        run: git submodule update --init
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python
-        uses: actions/setup-python@v2
+        uses: actions/setup-python@v5
         with:
-          python-version: 3.9
+          python-version: "3.12"
 
       - name: Install dependencies
         run: |
+          sudo apt-get update
           sudo apt-get install -y gcc build-essential linux-headers-$(uname -r) git
           pip install -r buildins/requirements.txt
 
-      - name: Start server
-        run: python agent.py -host 0.0.0.0 -p 3000 ${{ matrix.test_case.TEST_SCRIPT }} &
-
-      - name: Wait for server to boot up
-        run: sleep 5
-
-      - name: Run tests
+      - name: Start the agent
         run: |
-          python tests/test_client.py > result.out
+          python agent.py -host 0.0.0.0 -p 3000 -c haproxy-agent.ini \
+            --log-level DEBUG ${{ matrix.test_case.TEST_SCRIPT }} &
+          echo $! > agent.pid
+
+      - name: Run the agent check
+        run: |
+          python tests/agent_client.py -host 127.0.0.1 -p 3000 > result.out
           cat result.out
-          if [ "$(cat result.out)" = "${{ matrix.test_case.TEST_RESULT }}" ] || [ "${{ matrix.test_case.TEST_RESULT }}" = "any" ]; then
-            exit 0
-          else
+          if [ "${{ matrix.test_case.TEST_RESULT }}" = "valid" ]; then
+            # the buildin checks measure the runner, so only the answer format
+            # can be checked here, the client already refuses anything but a weight
+            grep -Eq '^[0-9]+%$' result.out
+          elif [ "$(cat result.out)" != "${{ matrix.test_case.TEST_RESULT }}" ]; then
+            echo "expected ${{ matrix.test_case.TEST_RESULT }}"
             exit 1
           fi
-      - name: Install as service
-        if: ${{ matrix.test_case.TEST_RESULT == 'any' }}
+
+      - name: The agent still runs
+        run: kill -0 $(cat agent.pid)
+
+      - name: Show the agent log
+        if: failure()
+        run: cat haproxy-agent.log || true
+
+      - name: Stop the agent
+        if: always()
+        run: kill $(cat agent.pid) || true
+
+  service:
+    name: Install as service
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # the service runs with the interpreter of the system, not with the one of
+      # setup-python, so the buildin requirements have to go into that one
+      - name: Install dependencies
         run: |
-          sudo ./install-service.sh
-          systemctl is-active --quiet haproxy-agent
+          sudo apt-get update
+          sudo apt-get install -y gcc build-essential linux-headers-$(uname -r) git
+          /usr/bin/python3 -c 'import sys; print(sys.version)'
+          sudo /usr/bin/python3 -m pip install --break-system-packages -r buildins/requirements.txt
+
+      - name: Install as service
+        run: sudo ./install-service.sh
+
+      - name: Ask the installed service
+        # the client waits for the port, systemctl is-active is no proof that the
+        # agent itself did not die right away
+        run: python tests/agent_client.py -host 127.0.0.1 -p 3000 -w 25
+
+      - name: Show what the service did
+        if: failure()
+        run: |
+          sudo systemctl status haproxy-agent --no-pager --lines 50 || true
+          sudo journalctl -u haproxy-agent --no-pager -n 100 || true
+          sudo cat /var/log/haproxy-agent.log || sudo cat haproxy-agent.log || true
