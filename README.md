@@ -20,7 +20,7 @@ git submodule update --init
 
 ## Weighting
 
-The weights of the agent are configurable. In the following you can see the default values, but you may need to adjust this for your needs in the `haproxy-service.ini` configuration file. 
+The weights of the agent are configurable. In the following you can see the default values, but you may need to adjust this for your needs in the `haproxy-agent.ini` configuration file. 
 
 ### Load profile:
 
@@ -61,6 +61,10 @@ Note: The python dependencies are only comming from the buildins.
 ### Installer
 
 Just run `sudo ./install-service.sh` in the **root directory** of this repository.
+
+The service starts `start.sh`, which runs the agent with the `python3` on the
+`PATH`. Set `PYTHON_BIN` there (or in `haproxy-agent.conf`) if the buildin
+requirements were installed into another interpreter.
 
 ### Install Manually
 
@@ -110,6 +114,15 @@ The agent comes with its own buildin modules, do you can use `buildins` for this
 python3 agent.py -host 0.0.0.0 -p 3000 -c haproxy-agent.ini buildins
 ```
 
+Every option except of the module path may also be given in the configuration
+file. Options given on the command line overwrite the configuration file, the
+`LOG_LEVEL` and `LOG_FILE` environment variables (see `haproxy-agent.conf`) sit
+in between:
+
+```
+python3 agent.py --log-level DEBUG --log-file /var/log/haproxy-agent/agent.log buildins
+```
+
 Note: The arguments directly given to the agent overwrite the haproxy-agent.ini file configuration!
 
 ### Variables
@@ -122,6 +135,8 @@ Description of the variables in the haproxy-agent.ini file:
 |               | port                         | 3000    | Binding port of the agent                                                                                                                                                     |
 | check.general | max_weight                   | 100     | Maximum weight the agent sends to the haproxy. This setting clips every other maximum weight!                                                                                 |
 |               | min_weight                   | 0       | Minimum weight the agent sends to the haproxy. This setting clips every other minimum weight! Set to 1 if you don't want to go into the drain state of haproxy ever!          |
+|               | fallback_weight              | min_weight | Weight the agent sends when a check can not be performed, e.g. because the check module raises, returns an unusable result or runs into `check_timeout`. Defaults to `min_weight`, so a broken agent drains its own instance. |
+|               | check_timeout                | 2       | Seconds a single check may take before the agent abandons it and uses `fallback_weight` for it. Set it to 0 to wait forever. Keep it below the `agent-inter` of your haproxy backend! |
 | check.load    | weight                       | 100     | Start weight of the load check for calculations                                                                                                                               |
 |               | min_weight                   | 1       | Minimum weight the load check can return. The default is set to 1, so high loads don't cause every server to drain                                                            |
 |               | max_weight                   | 100     | Maximum weight the load check can return                                                                                                                                      |
@@ -135,6 +150,46 @@ Description of the variables in the haproxy-agent.ini file:
 |               | degrading_threshold          | 30      | Start degrading at 30% **free ram** left                                                                                                                                      |
 |               | degraded_weight              | 50      | Start weight of ram weight loss                                                                                                                                               |
 |               | fully_degraded_threshold     | 5       | **Free ram** percentage at which the weight is 0. Please note, that check.general/min_weight and check.ram/min_weight can clip the weight, so weight 0 might not be returned! |
+| logging       | level                        | WARNING | One of `CRITICAL`, `ERROR`, `WARNING`, `INFO`, `DEBUG`. Overwritten by `--log-level` and the `LOG_LEVEL` environment variable                                                 |
+|               | file                         | haproxy-agent.log | Log file, a relative path is taken from the working directory of the agent. An empty value logs to stdout only. Overwritten by `--log-file` and the `LOG_FILE` environment variable. The file is rotated after 1 MB and keeps 3 backups |
+
+### Failure behaviour
+
+Haproxy treats an agent that does not answer as a dead server, so the agent
+answers **every** connection with a weight:
+
+- A check module that raises, returns an unusable result (the ram plugin does
+  so when it can not read `/proc/meminfo`) or does not answer within
+  `check_timeout` contributes the `fallback_weight`.
+- A custom module that does not provide a `check()` returning an `int` is
+  skipped at startup, the remaining checks still run.
+- A configuration the weights can not be calculated from (for example a
+  `degrading_threshold` on `max_weight`, which would divide by zero) stops the
+  agent at startup with a message naming the option, instead of failing every
+  single check.
+
+Since all weights are combined by their minimum, one failing check degrades the
+instance to the `fallback_weight` while the healthy checks can still raise it
+again. Set `fallback_weight` to `1` if a broken check should never drain the
+instance completely.
+
+## Testing an installation
+
+Ask the agent the same way haproxy does it:
+
+```commandline
+python3 tests/agent_client.py -host 127.0.0.1 -p 3000
+```
+
+It waits for the agent, prints the answer and exits non zero when the agent is
+unreachable or answers something else than a weight. `HOST` and `PORT`
+environment variables are honoured too.
+
+The test suite of the agent itself needs no dependencies:
+
+```commandline
+python3 -m unittest discover -s tests -p "test_*.py"
+```
 
 ## License
 
