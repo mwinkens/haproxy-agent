@@ -137,6 +137,8 @@ Description of the variables in the haproxy-agent.ini file:
 |               | min_weight                   | 0       | Minimum weight the agent sends to the haproxy. This setting clips every other minimum weight! Set to 1 if you don't want to go into the drain state of haproxy ever!          |
 |               | fallback_weight              | min_weight | Weight the agent sends when a check can not be performed, e.g. because the check module raises, returns an unusable result or runs into `check_timeout`. Defaults to `min_weight`, so a broken agent drains its own instance. |
 |               | check_timeout                | 2       | Seconds a single check may take before the agent abandons it and uses `fallback_weight` for it. Set it to 0 to wait forever. Keep it below the `agent-inter` of your haproxy backend! |
+|               | strict_check_modules         | 1       | The agent exits when a configured check can not be loaded. Set it to 0 to keep it running, the unusable check then always degrades to `fallback_weight` instead of silently disappearing from the weight calculation. |
+|               | allowed_check_directories    | unset   | Comma separated directories that may hold the real file of a check, e.g. the directory of a module that is symlinked into the check directory. Outside these directories a symlink is refused. |
 | check.load    | weight                       | 100     | Start weight of the load check for calculations                                                                                                                               |
 |               | min_weight                   | 1       | Minimum weight the load check can return. The default is set to 1, so high loads don't cause every server to drain                                                            |
 |               | max_weight                   | 100     | Maximum weight the load check can return                                                                                                                                      |
@@ -200,16 +202,23 @@ The rules the agent enforces:
 - The module name is a valid python identifier, it may not contain a path and it
   may not be the name of a python module (`logging`, `os`, ...) because the check
   would shadow it. The agent refuses to start on such a name.
-- The file stays inside the check directory, a symlink that points somewhere else
-  is not followed.
-- The module has to provide a `check()` the agent can call without arguments. A
-  module without it is skipped at startup, with a warning, the other checks keep
-  working.
+- The file stays inside the check directory. A third party check module that
+  lives in its own directory can be symlinked into the check directory, but the
+  real file then has to be listed in `check.general/allowed_check_directories`;
+  a symlink into a directory nobody declared as trusted is not followed.
+- The module has to provide a `check()` the agent can call without arguments.
 - `check()` returns an `int` weight, `bool` does not count as one. Anything else
   is treated as a failed check.
 - `check()` is called once per agent-check and has to return within
   `check.general/check_timeout`. A check that raises, hangs or returns garbage
-  contributes `check.general/fallback_weight`.
+  contributes `check.general/fallback_weight`. A check that talks to another
+  service has to keep its own timeout below `check_timeout`, otherwise the agent
+  abandons it before it can report what it learned.
+- If one of the configured checks can not be loaded the agent refuses to start,
+  because an agent that weighs with a part of its checks looks healthy while it
+  ignores the missing one. `check.general/strict_check_modules = 0` turns that
+  into the tolerant behaviour: the unusable check reports `fallback_weight` on
+  every agent-check and the other checks keep working.
 - The weight is clipped to `check.general/min_weight` and `max_weight`, the
   minimum over all checks is what haproxy gets.
 

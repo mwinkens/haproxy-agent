@@ -24,6 +24,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for the agent, validates the answer and exits non zero on a broken agent.
 - `tests/test_module_loading.py` covers the rules for check modules: which names
   are allowed, which files may be executed and what a module may not touch.
+- `check.general/strict_check_modules`: the agent exits when a configured check
+  can not be loaded (default `1`). With `0` the agent keeps running and the
+  unusable check contributes `fallback_weight` on every agent-check.
+- `check.general/allowed_check_directories`: directories that may hold the real
+  file of a check, so a third party check module can stay in its own directory
+  and be symlinked into the check directory, as the READMEs of those checks
+  suggest. Outside of these directories a symlink is still refused.
+- `tests/test_nextcloud_check.py` installs a real third party check module the
+  way its own README documents it, with a symlink, and covers all three cases:
+  trusted symlink, untrusted symlink and `strict_check_modules = 0`.
 
 ### Changed
 
@@ -58,10 +68,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   machine does not run twice, and a check that blocks can not hold up the start
   of the agent. The return value is validated on every agent-check, where a
   wrong type degrades the weight to `fallback_weight`.
-- A check module that can not be imported is skipped instead of stopping the
-  agent. One missing requirement of one optional check used to leave the instance
-  without any weight at all; now the remaining checks keep weighing and only an
-  agent without a single usable check gives up.
+- Whether a check that can not be loaded stops the agent is a decision now, see
+  the new `check.general/strict_check_modules`. The default stops the agent, the
+  old behaviour of giving up on a single missing requirement of an optional check
+  is available with `strict_check_modules = 0`.
 
 ### Security
 
@@ -70,8 +80,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `../../etc/some-check` can no longer make the agent execute an arbitrary file
   with the privileges of the agent (root in the shipped service unit).
 - A check file has to stay inside the check directory (or inside the buildin
-  directory), so a symlink in the check directory can not point the agent at a
-  file somewhere else on the machine.
+  directory or a directory listed in the new `check.general/allowed_check_directories`),
+  so a symlink in the check directory can not point the agent at a file somewhere
+  else on the machine without being declared as trusted.
+- **A configured check that can not be loaded does not silently disappear any
+  more.** The weight of the remaining checks used to be sent as if nothing was
+  missing, which fails open: a check that is there to drain an instance from the
+  pool stops draining it. The agent now stops with a message naming the check and
+  its reason, or, with `strict_check_modules = 0`, keeps the check and lets it
+  fail into its `fallback_weight` on every agent-check.
 - Check modules are imported as `haproxy_agent_checks.<name>` and never under
   their bare name. A file called `logging.py` in the check directory used to
   become the `logging` module of the whole process, which broke every later

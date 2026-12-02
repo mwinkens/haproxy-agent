@@ -105,12 +105,15 @@ class AgentResilienceTest(unittest.TestCase):
     def test_a_module_without_a_usable_check_is_skipped(self):
         # the check of this module needs an argument, so the agent can not call
         # it. It is skipped at startup and must not influence the weight, the
-        # healthy ram and load checks of the fixture still answer 100 %
+        # the check with the broken contract degrades the instance on its own, the
+        # healthy ram and load checks of the fixture can not lift it back up
         agent = self.run_agent(
             "bad_contract",
-            general="check_modules = check_ram, check_load, check_broken",
+            general="strict_check_modules = 0\n"
+            "fallback_weight = 7\n"
+            "check_modules = check_ram, check_load, check_broken",
         )
-        self.assertEqual(agent.ask(), "100%")
+        self.assertEqual(agent.ask(), "7%")
         self.assertIn("requires the argument", agent.output())
 
     def test_a_check_that_returns_garbage_uses_the_fallback_weight(self):

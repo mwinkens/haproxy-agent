@@ -25,7 +25,7 @@ import threading
 
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # the buildin checks live next to the agent, so they are found no matter what
 # the working directory of the service or the caller is
@@ -364,6 +364,8 @@ class AgentPolicy:
             "fallback_weight": "",
             "check_timeout": "2",
             "check_modules": f"{CHECK_RAM_MODULE_NAME}, {CHECK_LOAD_MODULE_NAME}",
+            "allowed_check_directories": "",
+            "strict_check_modules": "1",
         },
         "check.load": {
             "weight": "100",
@@ -412,6 +414,25 @@ class AgentPolicy:
             error = module_name_error(module_name)
             if error:
                 errors.append(error)
+
+        # a configured check can either stop the agent or degrade it, but it is
+        # never allowed to disappear silently
+        self.strict_check_modules = bool(
+            self._number(
+                general, "check.general", "strict_check_modules", errors, minimum=0
+            )
+        )
+        self.allowed_check_directories = [
+            Path(directory.strip())
+            for directory in str(general["allowed_check_directories"]).split(",")
+            if directory.strip()
+        ]
+        for directory in self.allowed_check_directories:
+            if not directory.is_dir():
+                errors.append(
+                    f"[check.general] allowed_check_directories entry {directory} is "
+                    "not a directory"
+                )
 
         self.general_max_weight = self._number(
             general, "check.general", "max_weight", errors, minimum=0
@@ -843,7 +864,7 @@ class HaproxyAgentServer(socketserver.ThreadingTCPServer):
 
 
 def outside_check_directories_error(
-    check_path: Path, check_directory_path: Path
+    check_path: Path, check_directory_path: Path, allowed: Iterable[Path] = ()
 ) -> str:
     """
     Why a check file may not be loaded because it is outside every directory the
@@ -852,20 +873,25 @@ def outside_check_directories_error(
     The module names are validated by the configuration already, this is the
     second line of defence: a symlink inside the check directory may not point
     the agent at a file somewhere else, because that file is executed with the
-    privileges of this agent.
+    privileges of this agent. Directories listed in
+    check.general/allowed_check_directories are trusted for that and are allowed
+    to hold the real file of a check.
 
     :param check_path: the file that would be imported
     :param check_directory_path: the directory configured on the command line
+    :param allowed: additional directories that may hold the real file
     :return: the reason the file can not be loaded, empty when it can
     """
     resolved = check_path.resolve()
     directories = [check_directory_path.resolve(), BUILTIN_DIRECTORY.resolve()]
+    directories.extend(directory.resolve() for directory in allowed)
     for directory in directories:
         if resolved.is_relative_to(directory):
             return ""
     return (
-        f"{resolved} is not inside the check directory {directories[0]}, it may be a "
-        "symlink pointing somewhere else"
+        f"{resolved} is not inside the check directory {directories[0]}, the buildin "
+        "directory or an entry of allowed_check_directories, it may be a symlink "
+        "pointing somewhere else"
     )
 
 
@@ -908,13 +934,50 @@ def check_contract_error(module: Any, module_name: str) -> str:
     return ""
 
 
+class UnusableCheckModule:
+    """
+    A configured check that can not be loaded
+
+    It takes the place of the module the agent could not use, so the check keeps
+    failing into the fallback weight of its own configuration instead of vanishing
+    from the weight calculation. A check that is simply not there would leave every
+    other check alone in charge, which is the opposite of what was configured.
+    """
+
+    def __init__(self, module_name: str, reason: str):
+        self.module_name = module_name
+        self.reason = reason
+
+    def check(self) -> int:
+        raise CheckError(
+            f"the configured check {self.module_name} can not be used: {self.reason}"
+        )
+
+
 def create_module_dictionary(
-    check_directory_path: Path, check_modules: List[str]
+    check_directory_path: Path,
+    check_modules: List[str],
+    allowed_directories: Iterable[Path] = (),
+    strict: bool = True,
 ) -> Dict[str, Any]:
     """
     Create a module dictionary by name
+
+    :param check_directory_path: directory the check files are looked up in
+    :param check_modules: the configured check module names
+    :param allowed_directories: directories that may hold the real file of a check
+    :param strict: give up when a configured check can not be loaded, otherwise
+                   keep its name as a check that always fails
     """
-    module_dictionary = {}
+    module_dictionary: Dict[str, Any] = {}
+    failures: List[Tuple[str, str]] = []
+
+    def unusable(module_name: str, reason: str) -> None:
+        """
+        Report why a configured check can not be used and remember it
+        """
+        logger.error("Could not use the check %s: %s", module_name, reason)
+        failures.append((module_name, reason))
 
     for module_name in check_modules:
         if not module_name:
@@ -924,13 +987,11 @@ def create_module_dictionary(
         # that build the list themselves
         error = module_name_error(module_name)
         if error:
-            logger.error("Could not load the check %s: %s", module_name, error)
+            unusable(module_name, error)
             continue
 
-        module_filename = f"{module_name}.py"
-
         # check that the module name exists
-        check_path = check_directory_path.joinpath(module_filename)
+        check_path = check_directory_path.joinpath(f"{module_name}.py")
         if not check_path.is_file():
             builtin_path = (
                 Path(BUILTIN_MODULES[module_name])
@@ -945,29 +1006,28 @@ def create_module_dictionary(
                 )
                 check_path = builtin_path
             elif builtin_path:
-                logger.error(
-                    "Could not find the check %s, neither in %s nor as build in "
-                    "check in %s",
+                unusable(
                     module_name,
-                    check_directory_path,
-                    BUILTIN_DIRECTORY,
+                    f"it is neither in {check_directory_path} nor as buildin check in "
+                    f"{BUILTIN_DIRECTORY}, did you forget 'git submodule update --init'?",
                 )
                 continue
             else:
-                logger.error(
-                    "%s does not exist or is not a file, module not found",
-                    check_path.absolute(),
+                unusable(
+                    module_name,
+                    f"{check_path.absolute()} does not exist or is not a file",
                 )
                 continue
 
         # the file has to stay inside the directories we load checks from
-        escape = outside_check_directories_error(check_path, check_directory_path)
+        escape = outside_check_directories_error(
+            check_path, check_directory_path, allowed_directories
+        )
         if escape:
-            logger.error("Could not load the check %s: %s", module_name, escape)
+            unusable(module_name, escape)
             continue
 
         # check that the module can be loaded
-        loaded_module = None
         try:
             loaded_module = import_module(check_path, module_name)
             if module_name not in BUILTIN_MODULES:
@@ -975,36 +1035,38 @@ def create_module_dictionary(
                 if contract_error:
                     raise ValueError(contract_error)
         except (ImportError, OSError) as missing:
-            # ModuleNotFoundError and FileNotFoundError are covered by these, a
-            # single check that can not be imported does not justify an agent
-            # that stops weighing, the checks that work keep the instance in the
-            # pool. If nothing can be loaded at all, main() gives up
-            logger.error(
-                "Could not import the check %s from %s, skipping it! Did you forget "
-                "'git submodule update --init' or the requirements of the buildin "
-                "checks? (%s)",
+            # ModuleNotFoundError and FileNotFoundError are covered by these, the
+            # hint is only ever useful for the checks out of the buildins submodule
+            unusable(
                 module_name,
-                check_path,
-                missing,
+                f"the import of {check_path} failed ({missing})"
+                + (
+                    ", did you forget 'git submodule update --init' or the "
+                    "requirements of the buildin checks?"
+                    if module_name in BUILTIN_MODULES
+                    else ""
+                ),
             )
-            logger.debug(
-                "Traceback of the check that could not be imported:", exc_info=True
-            )
-            continue
-
         except ValueError as value_error:
-            logger.warning("Exception from %s:", module_name)
-            logger.warning("%s", value_error)
-            logger.warning("Could not load %s, skipping it!", module_name)
-            continue
-
+            unusable(module_name, str(value_error))
         except Exception as error:  # noqa: BLE001 - a broken module may not kill the agent
-            logger.error("Could not load the check %s: %s", module_name, error)
-            logger.debug("Traceback of the module that could not be loaded:", exc_info=True)
-            continue
-
-        if loaded_module:
+            unusable(module_name, f"{error!r}")
+            logger.debug(
+                "Traceback of the module that could not be loaded:", exc_info=True
+            )
+        else:
             module_dictionary[module_name] = loaded_module
+
+    if failures:
+        if strict:
+            logger.critical(
+                "Not every configured check could be loaded, the agent refuses to "
+                "weigh with a part of the checks: %s",
+                "; ".join(f"{name}: {reason}" for name, reason in failures),
+            )
+            sys.exit(1)
+        for module_name, reason in failures:
+            module_dictionary[module_name] = UnusableCheckModule(module_name, reason)
     return module_dictionary
 
 
@@ -1066,7 +1128,10 @@ def main(host, port, check_directory_path, config_path, log_level=None, log_file
         check_directory_path = BUILTIN_DIRECTORY
 
     module_dictionary = create_module_dictionary(
-        check_directory_path, policy.check_module_names
+        check_directory_path,
+        policy.check_module_names,
+        allowed_directories=policy.allowed_check_directories,
+        strict=policy.strict_check_modules,
     )
 
     if not module_dictionary:
